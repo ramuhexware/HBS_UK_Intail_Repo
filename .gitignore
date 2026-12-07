@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Environment & secrets (keep .env.example)
+.env
+.env.local
+.env.*.local
+
+# Logs & debug
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+*.spool
+
+# Test & coverage reports
+coverage/
+.vitest/
+
+# Infrastructure (Terraform / AWS SAM)
+.terraform/
+*.tfstate
+*.tfstate.*
+.aws-sam/
+samconfig.toml
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,112 @@
+-- ============================================================================
+-- HBSUK NHS Platform & Model A ADHD Pathway
+-- Script: 07_pkg_reporting_mviews.sql
+-- Purpose: Manually Maintained Materialized Views, GTT Worklists & SQS Outbox Fetch
+-- ============================================================================
+
+CREATE OR REPLACE PACKAGE PKG_REPORTING_MVS AS
+    PROCEDURE REFRESH_PATHWAY_DASHBOARD_MV;
+
+    PROCEDURE BUILD_TRIAGE_WORKLIST(
+        p_cursor OUT SYS_REFCURSOR
+    );
+
+    PROCEDURE FETCH_PENDING_SQS_OUTBOX(
+        p_batch_size IN  NUMBER DEFAULT 25,
+        p_cursor     OUT SYS_REFCURSOR
+    );
+
+    PROCEDURE MARK_OUTBOX_PUBLISHED(
+        p_event_id IN NUMBER,
+        p_status   IN VARCHAR2 -- PUBLISHED | DEAD_LETTER
+    );
+END PKG_REPORTING_MVS;
+/
+
+CREATE OR REPLACE PACKAGE BODY PKG_REPORTING_MVS AS
+
+    -- Legacy pattern: Manually maintained materialized view snapshot table
+    PROCEDURE REFRESH_PATHWAY_DASHBOARD_MV IS
+    BEGIN
+        DELETE FROM MV_PATHWAY_DASHBOARD_STATS;
+
+        INSERT INTO MV_PATHWAY_DASHBOARD_STATS (
+            PHASE_NAME, PATIENT_COUNT, NON_COMPLIANT_COUNT, AVG_WAIT_DAYS, LAST_REFRESHED_AT
+        )
+        SELECT
+            p.CURRENT_PHASE,
+            COUNT(DISTINCT p.PATIENT_ID),
+            SUM(CASE WHEN a.STATUS = 'NON_COMPLIANT_LOCKED' THEN 1 ELSE 0 END),
+            ROUND(AVG(EXTRACT(DAY FROM (SYSTIMESTAMP - p.CREATED_AT))), 2),
+            SYSTIMESTAMP
+        FROM HBS_PATIENTS p
+        LEFT JOIN HBS_APPOINTMENTS a ON a.PATIENT_ID = p.PATIENT_ID
+        WHERE p.OPTED_OUT = 'N'
+        GROUP BY p.CURRENT_PHASE;
+    END REFRESH_PATHWAY_DASHBOARD_MV;
+
+    -- Populates session GTT_TRIAGE_WORKLIST and returns REF CURSOR
+    PROCEDURE BUILD_TRIAGE_WORKLIST(
+        p_cursor OUT SYS_REFCURSOR
+    ) IS
+    BEGIN
+        DELETE FROM GTT_TRIAGE_WORKLIST;
+
+        INSERT INTO GTT_TRIAGE_WORKLIST (
+            PATIENT_ID, NHS_NUMBER, PRIORITY_BAND,
+            PATIENT_QUEST_DONE, OBSERVER_QUEST_DONE, VITALS_FRESH, WAIT_DAYS
+        )
+        SELECT
+            p.PATIENT_ID,
+            p.NHS_NUMBER,
+            NVL(r.PRIORITY_BAND, 'ROUTINE'),
+            CASE WHEN EXISTS (
+                SELECT 1 FROM HBS_QUESTIONNAIRES q
+                 WHERE q.PATIENT_ID = p.PATIENT_ID AND q.FORM_TYPE = 'BAARS_IV_SELF' AND q.STATUS = 'COMPLETED'
+            ) THEN 'Y' ELSE 'N' END,
+            CASE WHEN NOT EXISTS (
+                SELECT 1 FROM HBS_QUESTIONNAIRES q
+                 WHERE q.PATIENT_ID = p.PATIENT_ID AND q.FORM_TYPE = 'BAARS_IV_OBSERVER' AND q.STATUS = 'PENDING'
+            ) THEN 'Y' ELSE 'N' END,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM HBS_VITALS v
+                 WHERE v.PATIENT_ID = p.PATIENT_ID AND v.RECORDED_AT >= SYSTIMESTAMP - INTERVAL '30' DAY
+            ) THEN 'Y' ELSE 'N' END,
+            TRUNC(SYSDATE - CAST(p.CREATED_AT AS DATE))
+        FROM HBS_PATIENTS p
+        LEFT JOIN HBS_REFERRALS r ON r.PATIENT_ID = p.PATIENT_ID
+        WHERE p.OPTED_OUT = 'N';
+
+        OPEN p_cursor FOR
+            SELECT * FROM GTT_TRIAGE_WORKLIST
+             ORDER BY WAIT_DAYS DESC;
+    END BUILD_TRIAGE_WORKLIST;
+
+    PROCEDURE FETCH_PENDING_SQS_OUTBOX(
+        p_batch_size IN  NUMBER DEFAULT 25,
+        p_cursor     OUT SYS_REFCURSOR
+    ) IS
+    BEGIN
+        OPEN p_cursor FOR
+            SELECT EVENT_ID, QUEUE_NAME, EVENT_TYPE, CORRELATION_ID,
+                   DEDUPLICATION_ID, PAYLOAD_JSON, RETRY_COUNT, CREATED_AT
+              FROM SQS_OUTBOX_EVENTS
+             WHERE PUBLISH_STATUS = 'PENDING'
+             ORDER BY EVENT_ID ASC
+             FETCH FIRST p_batch_size ROWS ONLY;
+    END FETCH_PENDING_SQS_OUTBOX;
+
+    PROCEDURE MARK_OUTBOX_PUBLISHED(
+        p_event_id IN NUMBER,
+        p_status   IN VARCHAR2
+    ) IS
+    BEGIN
+        UPDATE SQS_OUTBOX_EVENTS
+           SET PUBLISH_STATUS = p_status,
+               RETRY_COUNT    = CASE WHEN p_status = 'PENDING' THEN RETRY_COUNT + 1 ELSE RETRY_COUNT END,
+               PUBLISHED_AT   = CASE WHEN p_status = 'PUBLISHED' THEN SYSTIMESTAMP ELSE PUBLISHED_AT END
+         WHERE EVENT_ID = p_event_id;
+    END MARK_OUTBOX_PUBLISHED;
+
+END PKG_REPORTING_MVS;
+/

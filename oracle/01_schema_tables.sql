@@ -1,0 +1,279 @@
+-- ============================================================================
+-- HBSUK NHS Platform & Model A ADHD Pathway
+-- Script: 01_schema_tables.sql
+-- Target: Oracle 19c Enterprise Edition
+-- Purpose: Core NHS + ADHD Pathway Tables, Sequences, GTTs, Outbox & MD2 Audit
+-- ============================================================================
+
+-- Sequences
+CREATE SEQUENCE SEQ_PATIENT_ID          START WITH 10001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_REFERRAL_ID         START WITH 20001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_QUESTIONNAIRE_ID    START WITH 30001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_VITALS_ID           START WITH 40001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_APPOINTMENT_ID      START WITH 50001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_ASSESSMENT_ID       START WITH 60001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_PRESCRIPTION_ID     START WITH 70001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_SCA_ID              START WITH 80001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_ANNUAL_REVIEW_ID    START WITH 85001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_AUDIT_ID            START WITH 900001 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_OUTBOX_EVENT_ID     START WITH 100001 INCREMENT BY 1 NOCACHE;
+
+-- ----------------------------------------------------------------------------
+-- 1. Core Patient & NHS Pathway Master
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_PATIENTS (
+    PATIENT_ID            NUMBER(12)     PRIMARY KEY,
+    NHS_NUMBER            VARCHAR2(10)   NOT NULL UNIQUE,
+    RIO_PATIENT_ID        VARCHAR2(32),
+    FIRST_NAME            VARCHAR2(80)   NOT NULL,
+    LAST_NAME             VARCHAR2(80)   NOT NULL,
+    DATE_OF_BIRTH         DATE           NOT NULL,
+    EMAIL                 VARCHAR2(160),
+    MOBILE_PHONE          VARCHAR2(24)   NOT NULL,
+    SMS_OPT_IN            CHAR(1)        DEFAULT 'Y' CHECK (SMS_OPT_IN IN ('Y', 'N')),
+    GP_PRACTICE_ODS       VARCHAR2(12)   NOT NULL,
+    GP_PRACTICE_NAME      VARCHAR2(120)  NOT NULL,
+    ICB_REGION            VARCHAR2(40)   DEFAULT 'SWL' NOT NULL,
+    FUNDING_MODEL         VARCHAR2(20)   DEFAULT 'NHS_MODEL_A' CHECK (FUNDING_MODEL IN ('NHS_MODEL_A', 'NHS_RTC', 'PRIVATE_MODEL_C')),
+    CURRENT_PHASE         VARCHAR2(40)   DEFAULT 'REFERRAL_INTAKE' NOT NULL,
+    OPTED_OUT             CHAR(1)        DEFAULT 'N' CHECK (OPTED_OUT IN ('Y', 'N')),
+    OPT_OUT_REASON        VARCHAR2(250),
+    CREATED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL,
+    UPDATED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+CREATE INDEX IDX_PATIENTS_PHASE ON HBS_PATIENTS(CURRENT_PHASE);
+CREATE INDEX IDX_PATIENTS_ICB   ON HBS_PATIENTS(ICB_REGION);
+
+-- ----------------------------------------------------------------------------
+-- 2. Phase 1: SPAR / e-RS & SWL RIO Referrals
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_REFERRALS (
+    REFERRAL_ID           NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    SOURCE_SYSTEM         VARCHAR2(20)   NOT NULL CHECK (SOURCE_SYSTEM IN ('SPAR_ERS', 'SWL_RIO', 'MANUAL_ADMIN')),
+    EXTERNAL_REF_ID       VARCHAR2(64)   NOT NULL UNIQUE,
+    REFERRING_GP_ODS      VARCHAR2(12)   NOT NULL,
+    PRIORITY_BAND         VARCHAR2(20)   DEFAULT 'ROUTINE' CHECK (PRIORITY_BAND IN ('ROUTINE', 'URGENT', 'HOT_LIST')),
+    SPAR_TRIAGE_STATUS    VARCHAR2(30)   DEFAULT 'PENDING_ADMIN' CHECK (SPAR_TRIAGE_STATUS IN ('PENDING_ADMIN', 'ADMIN_VALIDATED', 'CLINICAL_TRIAGE', 'ACCEPTED', 'EXCLUDED', 'OPTED_OUT')),
+    EXCLUSION_REASON      VARCHAR2(300),
+    TRIAGED_BY            VARCHAR2(80),
+    TRIAGED_AT            TIMESTAMP(6),
+    CREATED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 3. Phase 2: Questionnaires (BAARS-IV, PROMs, PREMs, Observer)
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_QUESTIONNAIRES (
+    QUESTIONNAIRE_ID      NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    FORM_TYPE             VARCHAR2(30)   NOT NULL CHECK (FORM_TYPE IN ('BAARS_IV_SELF', 'BAARS_IV_OBSERVER', 'PROMS', 'PREMS')),
+    RESPONDENT_ROLE       VARCHAR2(20)   NOT NULL CHECK (RESPONDENT_ROLE IN ('PATIENT', 'OBSERVER', 'ADMIN_PROXY')),
+    OBSERVER_NAME         VARCHAR2(120),
+    OBSERVER_EMAIL        VARCHAR2(160),
+    OBSERVER_TOKEN        VARCHAR2(64)   UNIQUE,
+    RESPONSES_JSON        CLOB           CHECK (RESPONSES_JSON IS JSON),
+    TOTAL_SCORE           NUMBER(6),
+    SUBSCALES_JSON        CLOB           CHECK (SUBSCALES_JSON IS JSON),
+    STATUS                VARCHAR2(20)   DEFAULT 'PENDING' CHECK (STATUS IN ('PENDING', 'COMPLETED')),
+    COMPLETED_AT          TIMESTAMP(6),
+    CREATED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+CREATE INDEX IDX_QUEST_PATIENT ON HBS_QUESTIONNAIRES(PATIENT_ID, FORM_TYPE, STATUS);
+
+-- ----------------------------------------------------------------------------
+-- 4. Phase 2 & 5: Physical Vitals Monitoring (NICE NG87 + Vitals Gate)
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_VITALS (
+    VITALS_ID             NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    CONTEXT_STAGE         VARCHAR2(30)   DEFAULT 'ONBOARDING_GATE' CHECK (CONTEXT_STAGE IN ('ONBOARDING_GATE', 'TITRATION', 'ANNUAL_REVIEW')),
+    BP_SYSTOLIC           NUMBER(3)      NOT NULL,
+    BP_DIASTOLIC          NUMBER(3)      NOT NULL,
+    HEART_RATE_BPM        NUMBER(3)      NOT NULL,
+    WEIGHT_KG             NUMBER(5,2)    NOT NULL,
+    HEIGHT_CM             NUMBER(5,2),
+    ECG_REQUIRED          CHAR(1)        DEFAULT 'N' CHECK (ECG_REQUIRED IN ('Y', 'N')),
+    ECG_CLEARED           CHAR(1)        DEFAULT 'N' CHECK (ECG_CLEARED IN ('Y', 'N')),
+    NICE_NG87_FLAG        VARCHAR2(30)   DEFAULT 'NORMAL' CHECK (NICE_NG87_FLAG IN ('NORMAL', 'BORDERLINE', 'CLINICAL_ALERT')),
+    RECORDED_BY           VARCHAR2(80)   NOT NULL,
+    RECORDED_AT           TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+CREATE INDEX IDX_VITALS_PATIENT_TIME ON HBS_VITALS(PATIENT_ID, RECORDED_AT DESC);
+
+-- ----------------------------------------------------------------------------
+-- 5. Phase 3: Clinical Triage & Risk Assessment
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_CLINICAL_TRIAGE (
+    TRIAGE_ID             NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    CLINICIAN_ID          VARCHAR2(80)   NOT NULL,
+    GP_CONNECT_PULLED     CHAR(1)        DEFAULT 'N' CHECK (GP_CONNECT_PULLED IN ('Y', 'N')),
+    RISK_LEVEL            VARCHAR2(20)   NOT NULL CHECK (RISK_LEVEL IN ('LOW', 'MODERATE', 'HIGH')),
+    GATEWAY_OUTCOME       VARCHAR2(40)   NOT NULL CHECK (GATEWAY_OUTCOME IN ('DIAGNOSTIC_ASSESSMENT', 'SUPPORTED_SELF_MANAGEMENT', 'REFER_OUT')),
+    CLINICAL_NOTES        CLOB,
+    DECIDED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 6. Phase 4: Appointments (Option A RIO-mastered / Option B HBSUK-mastered)
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_APPOINTMENTS (
+    APPOINTMENT_ID        NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    RIO_APPT_ID           VARCHAR2(64),
+    MASTER_MODE           VARCHAR2(15)   NOT NULL CHECK (MASTER_MODE IN ('OPTION_A_RIO', 'OPTION_B_HBSUK')),
+    MODALITY              VARCHAR2(15)   NOT NULL CHECK (MODALITY IN ('IN_PERSON', 'ONLINE_TWILIO')),
+    TWILIO_ROOM_SID       VARCHAR2(64),
+    CLINICIAN_ID          VARCHAR2(80)   NOT NULL,
+    CLINICAL_POOL         VARCHAR2(20)   DEFAULT 'TRUST' CHECK (CLINICAL_POOL IN ('TRUST', 'HYBRID', 'ABCUK')),
+    SCHEDULED_AT          TIMESTAMP(6)   NOT NULL,
+    VITALS_GATE_COMPLIANT CHAR(1)        DEFAULT 'N' CHECK (VITALS_GATE_COMPLIANT IN ('Y', 'N')),
+    STATUS                VARCHAR2(25)   DEFAULT 'SCHEDULED' CHECK (STATUS IN ('SCHEDULED', 'NON_COMPLIANT_LOCKED', 'COMPLETED', 'CANCELLED', 'DNA_HOTLIST_FILL')),
+    CREATED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 7. Phase 4: Diagnostic Assessment (DIVA-2 / DIVA-5) & RIO Write-back
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_ASSESSMENTS (
+    ASSESSMENT_ID         NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    APPOINTMENT_ID        NUMBER(12)     REFERENCES HBS_APPOINTMENTS(APPOINTMENT_ID),
+    CLINICIAN_ID          VARCHAR2(80)   NOT NULL,
+    DIVA_VERSION          VARCHAR2(10)   NOT NULL CHECK (DIVA_VERSION IN ('DIVA-2', 'DIVA-5')),
+    CHILDHOOD_INATTENTIVE NUMBER(2)      NOT NULL,
+    CHILDHOOD_HYPER_IMP   NUMBER(2)      NOT NULL,
+    ADULT_INATTENTIVE     NUMBER(2)      NOT NULL,
+    ADULT_HYPER_IMP       NUMBER(2)      NOT NULL,
+    IMPAIRMENT_CONFIRMED  CHAR(1)        DEFAULT 'N' CHECK (IMPAIRMENT_CONFIRMED IN ('Y', 'N')),
+    ICD11_CODE            VARCHAR2(20),
+    DIAGNOSIS_OUTCOME     VARCHAR2(40)   NOT NULL CHECK (DIAGNOSIS_OUTCOME IN ('ADHD_COMBINED', 'ADHD_INATTENTIVE', 'ADHD_HYPERACTIVE', 'NO_ADHD_DIAGNOSIS')),
+    ASSESSMENT_NOTES      CLOB,
+    RIO_WRITEBACK_STATUS  VARCHAR2(25)   DEFAULT 'QUEUED' CHECK (RIO_WRITEBACK_STATUS IN ('QUEUED', 'SENT_HL7', 'CONFIRMED', 'FAILED')),
+    RIO_HL7_MSG_ID        VARCHAR2(64),
+    ASSESSED_AT           TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 8. Phase 5: Medical Titration (EMPA Wet Signature) & Shared Care (SCA)
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_PRESCRIPTIONS (
+    PRESCRIPTION_ID       NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    CLINICIAN_ID          VARCHAR2(80)   NOT NULL,
+    MEDICATION_NAME       VARCHAR2(120)  NOT NULL,
+    DOSE_MG               VARCHAR2(40)   NOT NULL,
+    TITRATION_WEEK        NUMBER(3)      NOT NULL,
+    SYSTEM_USED           VARCHAR2(15)   DEFAULT 'EMPA' CHECK (SYSTEM_USED IN ('EMPA', 'CLEO')),
+    WET_SIGNATURE_VERIFIED CHAR(1)       DEFAULT 'N' CHECK (WET_SIGNATURE_VERIFIED IN ('Y', 'N')),
+    TRUST_AOVPN_VERIFIED  CHAR(1)        DEFAULT 'N' CHECK (TRUST_AOVPN_VERIFIED IN ('Y', 'N')),
+    EMPA_REF_ID           VARCHAR2(64),
+    STATUS                VARCHAR2(25)   DEFAULT 'ISSUED' CHECK (STATUS IN ('DRAFT', 'ISSUED', 'DISPENSED', 'CANCELLED')),
+    ISSUED_AT             TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+CREATE TABLE HBS_SHARED_CARE_AGREEMENTS (
+    SCA_ID                NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    CLINICIAN_ID          VARCHAR2(80)   NOT NULL,
+    STABLE_MEDICATION     VARCHAR2(120)  NOT NULL,
+    STABLE_DOSE           VARCHAR2(60)   NOT NULL,
+    DOCMAN_STATUS         VARCHAR2(25)   DEFAULT 'QUEUED' CHECK (DOCMAN_STATUS IN ('QUEUED', 'DISPATCHED', 'GP_ACCEPTED', 'GP_REJECTED', 'FAILED')),
+    DOCMAN_DOC_ID         VARCHAR2(64),
+    ESCALATED_RETAIN_CARE CHAR(1)        DEFAULT 'N' CHECK (ESCALATED_RETAIN_CARE IN ('Y', 'N')),
+    GENERATED_AT          TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL,
+    GP_RESPONDED_AT       TIMESTAMP(6)
+);
+
+-- ----------------------------------------------------------------------------
+-- 9. Phase 6: Annual Review & GP Handover
+-- ----------------------------------------------------------------------------
+CREATE TABLE HBS_ANNUAL_REVIEWS (
+    ANNUAL_REVIEW_ID      NUMBER(12)     PRIMARY KEY,
+    PATIENT_ID            NUMBER(12)     NOT NULL REFERENCES HBS_PATIENTS(PATIENT_ID),
+    CLINICIAN_ID          VARCHAR2(80)   NOT NULL,
+    REVIEW_OUTCOME        VARCHAR2(40)   NOT NULL CHECK (REVIEW_OUTCOME IN ('CONTINUE_SHARED_CARE', 'GP_HANDOVER_COMPLETE', 'RE_TITRATION_REQUIRED')),
+    CLINICAL_SUMMARY      CLOB,
+    DOCMAN_SENT           CHAR(1)        DEFAULT 'N' CHECK (DOCMAN_SENT IN ('Y', 'N')),
+    RIO_SYNCED            CHAR(1)        DEFAULT 'N' CHECK (RIO_SYNCED IN ('Y', 'N')),
+    REVIEWED_AT           TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 10. MD2 Medical Device Audit Log (Tamper-Evident Hash Chain)
+-- ----------------------------------------------------------------------------
+CREATE TABLE MD2_AUDIT_LOG (
+    AUDIT_ID              NUMBER(12)     PRIMARY KEY,
+    EVENT_TIMESTAMP       TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL,
+    USER_ID               VARCHAR2(80)   NOT NULL,
+    USER_ROLE             VARCHAR2(40)   NOT NULL,
+    ACTION_TYPE           VARCHAR2(40)   NOT NULL,
+    RESOURCE_TYPE         VARCHAR2(40)   NOT NULL,
+    RESOURCE_ID           VARCHAR2(64),
+    OUTCOME               VARCHAR2(20)   NOT NULL CHECK (OUTCOME IN ('SUCCESS', 'DENIED', 'ERROR')),
+    DENIAL_REASON         VARCHAR2(300),
+    CLIENT_IP             VARCHAR2(45),
+    PREV_RECORD_HASH      VARCHAR2(64),
+    RECORD_HASH           VARCHAR2(64)   NOT NULL,
+    PAYLOAD_SNAPSHOT      CLOB
+);
+
+CREATE INDEX IDX_MD2_AUDIT_TIME ON MD2_AUDIT_LOG(EVENT_TIMESTAMP DESC);
+
+-- ----------------------------------------------------------------------------
+-- 11. Transactional Outbox for AWS SQS Event Publishing
+-- ----------------------------------------------------------------------------
+CREATE TABLE SQS_OUTBOX_EVENTS (
+    EVENT_ID              NUMBER(12)     PRIMARY KEY,
+    QUEUE_NAME            VARCHAR2(80)   NOT NULL,
+    EVENT_TYPE            VARCHAR2(60)   NOT NULL,
+    CORRELATION_ID        VARCHAR2(64)   NOT NULL,
+    DEDUPLICATION_ID      VARCHAR2(128)  NOT NULL UNIQUE,
+    PAYLOAD_JSON          CLOB           NOT NULL CHECK (PAYLOAD_JSON IS JSON),
+    PUBLISH_STATUS        VARCHAR2(20)   DEFAULT 'PENDING' CHECK (PUBLISH_STATUS IN ('PENDING', 'PUBLISHED', 'DEAD_LETTER')),
+    RETRY_COUNT           NUMBER(3)      DEFAULT 0 NOT NULL,
+    CREATED_AT            TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL,
+    PUBLISHED_AT          TIMESTAMP(6)
+);
+
+-- ----------------------------------------------------------------------------
+-- 12. Legacy Global Temporary Tables (GTTs) for Session Worklists & Gate Checks
+-- ----------------------------------------------------------------------------
+CREATE GLOBAL TEMPORARY TABLE GTT_TRIAGE_WORKLIST (
+    PATIENT_ID            NUMBER(12),
+    NHS_NUMBER            VARCHAR2(10),
+    PRIORITY_BAND         VARCHAR2(20),
+    PATIENT_QUEST_DONE    CHAR(1),
+    OBSERVER_QUEST_DONE   CHAR(1),
+    VITALS_FRESH          CHAR(1),
+    WAIT_DAYS             NUMBER(6)
+) ON COMMIT PRESERVE ROWS;
+
+CREATE GLOBAL TEMPORARY TABLE GTT_VITALS_GATE_CHECK (
+    PATIENT_ID            NUMBER(12),
+    GATE_CLEARED          CHAR(1),
+    BLOCKING_REASONS      VARCHAR2(500)
+) ON COMMIT DELETE ROWS;
+
+-- ----------------------------------------------------------------------------
+-- 13. Manually Maintained Materialized View / Summary Snapshot Table (Legacy Pattern)
+-- ----------------------------------------------------------------------------
+CREATE TABLE MV_PATHWAY_DASHBOARD_STATS (
+    PHASE_NAME            VARCHAR2(40)   PRIMARY KEY,
+    PATIENT_COUNT         NUMBER(10)     DEFAULT 0 NOT NULL,
+    NON_COMPLIANT_COUNT   NUMBER(10)     DEFAULT 0 NOT NULL,
+    AVG_WAIT_DAYS         NUMBER(8,2)    DEFAULT 0 NOT NULL,
+    LAST_REFRESHED_AT     TIMESTAMP(6)   DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+CREATE OR REPLACE TRIGGER TRG_PATIENTS_UPDATED_AT
+BEFORE UPDATE ON HBS_PATIENTS
+FOR EACH ROW
+BEGIN
+    :NEW.UPDATED_AT := SYSTIMESTAMP;
+END;
+/

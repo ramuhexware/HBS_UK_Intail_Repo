@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  HBSUK NHS Platform & Model A ADHD Pathway - AWS SQS Queues, Dead-Letter Queues,
+  and TypeScript Lambda Workers (Integration Hub + Outbox Relay).
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, test, staging, prod]
+  OrdsBaseUrl:
+    Type: String
+    Default: https://ords.hbsuk.internal/ords/hbsuk_nhs
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Dead-Letter Queues (MD2 Compliance & Zero Message Loss)
+  # ---------------------------------------------------------------------------
+  ReferralIngestDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-referral-ingest-dlq-${EnvironmentName}
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  RioWritebackDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-rio-writeback-dlq-${EnvironmentName}.fifo
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600
+
+  DocmanDispatchDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-docman-dispatch-dlq-${EnvironmentName}
+      MessageRetentionPeriod: 1209600
+
+  NotificationsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-notifications-dlq-${EnvironmentName}
+      MessageRetentionPeriod: 1209600
+
+  # ---------------------------------------------------------------------------
+  # Primary SQS Queues
+  # ---------------------------------------------------------------------------
+  ReferralIngestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-referral-ingest-queue-${EnvironmentName}
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ReferralIngestDLQ.Arn
+        maxReceiveCount: 3
+
+  RioWritebackQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-rio-writeback-queue-${EnvironmentName}.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RioWritebackDLQ.Arn
+        maxReceiveCount: 5
+
+  DocmanDispatchQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-docman-dispatch-queue-${EnvironmentName}
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DocmanDispatchDLQ.Arn
+        maxReceiveCount: 4
+
+  NotificationsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub hbsuk-notifications-queue-${EnvironmentName}
+      VisibilityTimeout: 45
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationsDLQ.Arn
+        maxReceiveCount: 3
+
+  # ---------------------------------------------------------------------------
+  # TypeScript Lambda Workers
+  # ---------------------------------------------------------------------------
+  SqsWorkerLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hbsuk-adhd-sqs-worker-${EnvironmentName}
+      Runtime: nodejs22.x
+      Handler: dist/lambdas/sqsWorkerLambda.handler
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          ORDS_BASE_URL: !Ref OrdsBaseUrl
+          SQS_MODE: aws
+      Events:
+        ReferralIngestEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ReferralIngestQueue.Arn
+            BatchSize: 10
+        RioWritebackEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt RioWritebackQueue.Arn
+            BatchSize: 5
+        DocmanDispatchEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DocmanDispatchQueue.Arn
+            BatchSize: 10
+        NotificationsEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationsQueue.Arn
+            BatchSize: 10
+
+  OutboxPollerLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub hbsuk-oracle-outbox-poller-${EnvironmentName}
+      Runtime: nodejs22.x
+      Handler: dist/lambdas/sqsWorkerLambda.outboxPollerHandler
+      Timeout: 30
+      Environment:
+        Variables:
+          ORDS_BASE_URL: !Ref OrdsBaseUrl
+          SQS_MODE: aws
+      Events:
+        Schedule1Min:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+
+Outputs:
+  ReferralIngestQueueUrl:
+    Value: !Ref ReferralIngestQueue
+  RioWritebackQueueUrl:
+    Value: !Ref RioWritebackQueue
+  DocmanDispatchQueueUrl:
+    Value: !Ref DocmanDispatchQueue
+  NotificationsQueueUrl:
+    Value: !Ref NotificationsQueue
